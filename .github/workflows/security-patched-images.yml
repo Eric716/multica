@@ -33,7 +33,7 @@ jobs:
       DOCKERFILE: ${{ matrix.dockerfile }}
       BASE_COMMIT: 6fa2e2ea96c54985dc159f4447c918b486f2cd1d
       UPSTREAM_TAG: v0.18.0
-      PATCH_TAG: v0.18.0-patch.1
+      PATCH_TAG: v0.18.0-patch.2
       TRIVY: aquasec/trivy:0.73.0
     steps:
       - name: Checkout exact upstream release
@@ -85,6 +85,24 @@ jobs:
           PY
           if [ "$COMPONENT" = backend ]; then
             docker run --rm -v "$PWD/server:/src" -w /src golang:1.27.5-alpine sh -ec 'go get github.com/go-chi/chi/v5@v5.4.0 && go mod tidy'
+          elif [ "$COMPONENT" = collab ]; then
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path('package.json')
+          data = json.loads(p.read_text())
+          data['pnpm']['overrides'].update({
+              'parse5@7.3.0': '8.1.1',
+              'dompurify@3.4.0': '3.5.0',
+              'es-toolkit@1.45.1': '1.53.1',
+              'protobufjs@7.5.5': '7.6.1',
+              'linkify-it@5.0.0': '5.0.2',
+          })
+          p.write_text(json.dumps(data, indent=2) + '\n')
+          PY
+            docker run --rm -v "$PWD:/src" -w /src node:22.24.0-alpine3.24 sh -ec 'corepack enable && corepack prepare pnpm@10.28.2 --activate && pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile'
+            if git diff --quiet -- pnpm-lock.yaml; then echo 'Lockfile must change'; exit 1; fi
+            grep -F 'parse5@7.3.0' pnpm-lock.yaml
           fi
           git diff --check
           git diff > "$REPORT_DIR/patch.diff"
@@ -93,7 +111,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker build --pull --platform linux/amd64 -f "$DOCKERFILE" \
+          docker build --pull --provenance=false --sbom=false --platform linux/amd64 -f "$DOCKERFILE" \
             --build-arg "VERSION=$UPSTREAM_TAG" \
             --build-arg "COMMIT=$BASE_COMMIT" \
             --build-arg "DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -113,6 +131,16 @@ jobs:
           else
             docker run --rm --entrypoint /bin/sh "$IMAGE" -ec 'node --version; test "$(node -p process.versions.node)" = 22.24.0; ! command -v npm; test -s /app/LICENSE; test -s /app/NOTICE'
           fi
+          if [ "$COMPONENT" = collab ]; then
+            docker run -d --name multica-collab-smoke -e COLLAB_SECRET=ci-smoke-only -e MULTICA_API_URL=http://127.0.0.1:1 "$IMAGE"
+            trap 'docker logs multica-collab-smoke; docker rm -f multica-collab-smoke' EXIT
+            for i in $(seq 1 30); do
+              test "$(docker inspect -f '{{.State.Running}}' multica-collab-smoke)" = true
+              if docker logs multica-collab-smoke 2>&1 | grep -q 'collab listening'; then break; fi
+              sleep 1
+            done
+            docker logs multica-collab-smoke 2>&1 | grep 'collab listening'
+          fi
       - name: Scan patched image and enforce security gate
         shell: bash
         run: |
@@ -131,11 +159,17 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE"
-          docker image inspect --format '{{join .RepoDigests " "}}' "$IMAGE" | tee "$REPORT_DIR/published-digest.txt"
+          docker push --platform linux/amd64 "$IMAGE" | tee "$REPORT_DIR/push.log"
+          DIGEST=$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$REPORT_DIR/push.log" | tail -n 1 | cut -d' ' -f2)
+          test -n "$DIGEST"
+          printf '%s@%s\n' "${IMAGE%:*}" "$DIGEST" | tee "$REPORT_DIR/published-digest.txt"
           echo "Published: $IMAGE" >> "$GITHUB_STEP_SUMMARY"
           cat "$REPORT_DIR/published-digest.txt" >> "$GITHUB_STEP_SUMMARY"
           docker logout ghcr.io
+          docker image rm "$IMAGE"
+          DOCKER_CONFIG="$(mktemp -d)" docker pull --platform linux/amd64 "$IMAGE"
+          docker image inspect --format '{{join .RepoDigests " "}}' "$IMAGE" | tr ' ' '\n' | tee "$REPORT_DIR/anonymous-pull-digest.txt"
+          grep -Fxf "$REPORT_DIR/published-digest.txt" "$REPORT_DIR/anonymous-pull-digest.txt"
       - name: Preserve scan evidence and actual source diff
         if: always()
         uses: actions/upload-artifact@v4
