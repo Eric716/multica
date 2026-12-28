@@ -502,12 +502,12 @@ var (
 
 // antigravityEnv returns env with agy's default guards applied:
 //   - AGY_CLI_DISABLE_AUTO_UPDATE=true unless env already sets a non-empty value.
-//   - On headless Linux hosts without an available org.freedesktop.secrets D-Bus
-//     service where the unified file token exists,
-//     AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true unless env already sets a non-empty
-//     value. Without SSH_*, agy 1.6.x otherwise fails D-Bus lookup and falls
-//     back to the legacy antigravity-oauth-token path instead of the unified
-//     file (google-antigravity/antigravity-cli#2802, #13615).
+//   - On Linux hosts where the unified file token exists and agy has no keyring
+//     it can open, AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true unless env already sets
+//     a non-empty value. Without SSH_*, agy 1.6.x otherwise fails the keyring
+//     lookup and falls back to the legacy antigravity-oauth-token path instead
+//     of the unified file (google-antigravity/antigravity-cli#2802, #13615,
+//     #14008).
 func antigravityEnv(env []string) []string {
 	return antigravityEnvWith(antigravityGOOS, env, antigravitySecretServiceAvailable)
 }
@@ -601,13 +601,23 @@ func hasLinuxSessionBus(env []string) bool {
 	return false
 }
 
-// probeLinuxSecretServiceAvailable reports whether org.freedesktop.secrets is
-// currently owned or activatable on the user's D-Bus session bus. It returns
-// false only when no session bus is reachable or D-Bus confirms the service is
-// absent. Every inconclusive outcome (a probe timeout, a bus that answers one
-// query but not the next, neither busctl nor dbus-send installed) fails safe
-// to true: forcing file storage on a desktop host would bypass the keyring and
-// could run agy as whichever account the token file holds.
+// The collections agy reads its token from: "login" when it exists, otherwise
+// whatever the default alias points at.
+const (
+	secretServiceLoginCollection = "/org/freedesktop/secrets/collection/login"
+	secretServiceDefaultAlias    = "/org/freedesktop/secrets/aliases/default"
+)
+
+// probeLinuxSecretServiceAvailable reports whether agy can open a keyring
+// through org.freedesktop.secrets on the user's D-Bus session bus. The service
+// being present is not enough: gnome-keyring also runs on servers where no
+// keyring was ever created, or where nobody is there to unlock it. The probe
+// returns false only when no session bus is reachable, D-Bus confirms the
+// service is absent, or the service confirms agy cannot open its keyring. Every
+// inconclusive outcome (a probe timeout, a bus that answers one query but not
+// the next, neither busctl nor dbus-send installed) fails safe to true: forcing
+// file storage on a desktop host would bypass the keyring and could run agy as
+// whichever account the token file holds.
 func probeLinuxSecretServiceAvailable(env []string) bool {
 	if !hasLinuxSessionBus(env) {
 		return false
@@ -619,13 +629,22 @@ func probeLinuxSecretServiceAvailable(env []string) bool {
 		if err != nil {
 			return errors.Is(err, context.DeadlineExceeded)
 		}
-		if parseBusctlNameHasOwner(owned) {
-			return true
+		if !parseBusctlNameHasOwner(owned) {
+			activatable, err := runSecretServiceProbe(env, busctl, "--user", "call",
+				"org.freedesktop.DBus", "/org/freedesktop/DBus",
+				"org.freedesktop.DBus", "ListActivatableNames")
+			if err != nil {
+				return true
+			}
+			if !parseBusctlListActivatableNames(activatable) {
+				return false
+			}
 		}
-		activatable, err := runSecretServiceProbe(env, busctl, "--user", "call",
-			"org.freedesktop.DBus", "/org/freedesktop/DBus",
-			"org.freedesktop.DBus", "ListActivatableNames")
-		return err != nil || parseBusctlListActivatableNames(activatable)
+		unlock, err := runSecretServiceProbe(env, busctl, "--user", "call",
+			"org.freedesktop.secrets", "/org/freedesktop/secrets",
+			"org.freedesktop.Secret.Service", "Unlock", "ao", "2",
+			secretServiceLoginCollection, secretServiceDefaultAlias)
+		return err != nil || secretServiceKeyringUsable(env, unlock)
 	}
 	if dbusSend, err := exec.LookPath("dbus-send"); err == nil {
 		owned, err := runSecretServiceProbe(env, dbusSend, "--session", "--print-reply",
@@ -634,13 +653,22 @@ func probeLinuxSecretServiceAvailable(env []string) bool {
 		if err != nil {
 			return errors.Is(err, context.DeadlineExceeded)
 		}
-		if parseDbusSendNameHasOwner(owned) {
-			return true
+		if !parseDbusSendNameHasOwner(owned) {
+			activatable, err := runSecretServiceProbe(env, dbusSend, "--session", "--print-reply",
+				"--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
+				"org.freedesktop.DBus.ListActivatableNames")
+			if err != nil {
+				return true
+			}
+			if !parseDbusSendListActivatableNames(activatable) {
+				return false
+			}
 		}
-		activatable, err := runSecretServiceProbe(env, dbusSend, "--session", "--print-reply",
-			"--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
-			"org.freedesktop.DBus.ListActivatableNames")
-		return err != nil || parseDbusSendListActivatableNames(activatable)
+		unlock, err := runSecretServiceProbe(env, dbusSend, "--session", "--print-reply",
+			"--dest=org.freedesktop.secrets", "/org/freedesktop/secrets",
+			"org.freedesktop.Secret.Service.Unlock",
+			"array:objpath:"+secretServiceLoginCollection+","+secretServiceDefaultAlias)
+		return err != nil || secretServiceKeyringUsable(env, unlock)
 	}
 	return true
 }
@@ -675,6 +703,36 @@ func parseDbusSendNameHasOwner(out string) bool {
 
 func parseDbusSendListActivatableNames(out string) bool {
 	return strings.Contains(out, `"org.freedesktop.secrets"`)
+}
+
+var secretServiceObjectPath = regexp.MustCompile(`"(/[^"]*)"`)
+
+// secretServiceKeyringUsable interprets the reply to Unlock for the login
+// collection and the default alias. agy makes the same call before reading its
+// token. The call itself never shows a dialog: the reply lists the collections
+// that are open now, then a prompt object ("/" for none) the caller would have
+// to trigger for the rest. The Locked property cannot stand in for it, because
+// gnome-keyring reports a password-less keyring as locked until someone asks.
+//
+// busctl and dbus-send both print the object paths quoted and in that order.
+func secretServiceKeyringUsable(env []string, unlockReply string) bool {
+	matches := secretServiceObjectPath.FindAllStringSubmatch(unlockReply, -1)
+	if len(matches) == 0 {
+		return true // Not a reply we understand, so inconclusive.
+	}
+	prompt := matches[len(matches)-1][1]
+	var loginOpen, defaultOpen bool
+	for _, match := range matches[:len(matches)-1] {
+		loginOpen = loginOpen || match[1] == secretServiceLoginCollection
+		defaultOpen = defaultOpen || match[1] == secretServiceDefaultAlias
+	}
+	if prompt == "/" {
+		return loginOpen || defaultOpen
+	}
+	// Something is locked. If login is open, it is only the default alias, which
+	// agy does not need. Otherwise agy will raise the unlock dialog, which only
+	// someone at a display can answer.
+	return loginOpen || envValue(env, "DISPLAY") != "" || envValue(env, "WAYLAND_DISPLAY") != ""
 }
 
 func (b *antigravityBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {

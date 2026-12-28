@@ -551,8 +551,9 @@ func TestSecretServiceOutputParsers(t *testing.T) {
 }
 
 // TestProbeLinuxSecretServiceAvailable puts a scripted busctl or dbus-send on
-// PATH. Only an unreachable bus or a definite "not there" may report false;
-// a slow or half-answering bus says nothing about the keyring.
+// PATH. Only an unreachable bus, a definite "not there", or a keyring agy
+// cannot open may report false; a slow or half-answering bus says nothing
+// about the keyring. The Unlock replies are the ones gnome-keyring 46 gives.
 func TestProbeLinuxSecretServiceAvailable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the probe only runs on Linux and the fakes are shell scripts")
@@ -564,9 +565,16 @@ func TestProbeLinuxSecretServiceAvailable(t *testing.T) {
 	const (
 		unreachable = "echo 'connection refused' >&2; exit 1"
 		slow        = "exec /bin/sleep 30"
+		unexpected  = "echo unexpected-call >&2; exit 97"
+
+		login        = "/org/freedesktop/secrets/collection/login"
+		defaultAlias = "/org/freedesktop/secrets/aliases/default"
+		noPrompt     = "/"
+		prompt       = "/org/freedesktop/secrets/prompt/u1"
 	)
 	clis := []struct {
 		name, notOwned, owned, listWithout, listWith string
+		unlock                                       func(prompt string, unlocked ...string) string
 	}{
 		{
 			name:        "busctl",
@@ -574,6 +582,13 @@ func TestProbeLinuxSecretServiceAvailable(t *testing.T) {
 			owned:       "echo 'b true'",
 			listWithout: `echo 'as 1 "org.freedesktop.systemd1"'`,
 			listWith:    `echo 'as 1 "org.freedesktop.secrets"'`,
+			unlock: func(prompt string, unlocked ...string) string {
+				out := fmt.Sprintf("aoo %d", len(unlocked))
+				for _, path := range append(unlocked, prompt) {
+					out += fmt.Sprintf(" %q", path)
+				}
+				return "echo '" + out + "'"
+			},
 		},
 		{
 			name:        "dbus-send",
@@ -581,37 +596,75 @@ func TestProbeLinuxSecretServiceAvailable(t *testing.T) {
 			owned:       "echo '   boolean true'",
 			listWithout: `echo '      string "org.freedesktop.systemd1"'`,
 			listWith:    `echo '      string "org.freedesktop.secrets"'`,
+			unlock: func(prompt string, unlocked ...string) string {
+				out := "method return time=1.2 sender=:1.0 -> destination=:1.7 serial=11 reply_serial=2\n   array [\n"
+				for _, path := range unlocked {
+					out += fmt.Sprintf("      object path %q\n", path)
+				}
+				return "echo '" + out + fmt.Sprintf("   ]\n   object path %q'", prompt)
+			},
 		},
 	}
 	for _, cli := range clis {
+		// One script per CLI, answering from the probe's environment: macOS
+		// scans every new executable, which would dominate the test's runtime.
+		bin := t.TempDir()
+		writeTestExecutable(t, filepath.Join(bin, cli.name), []byte(`#!/bin/sh
+case "$*" in
+*NameHasOwner*) eval "$FAKE_NAME_HAS_OWNER" ;;
+*ListActivatableNames*) eval "$FAKE_LIST_NAMES" ;;
+*Unlock*) eval "$FAKE_UNLOCK" ;;
+*) echo "unexpected call: $*" >&2; exit 97 ;;
+esac
+`))
+		open := cli.unlock(noPrompt, login, defaultAlias)
 		tests := []struct {
 			name         string
 			nameHasOwner string
 			listNames    string
+			unlock       string
+			env          []string
 			want         bool
 		}{
-			{"owned", cli.owned, unreachable, true},
-			{"activatable", cli.notOwned, cli.listWith, true},
-			{"confirmed absent", cli.notOwned, cli.listWithout, false},
-			{"bus unreachable", unreachable, unreachable, false},
-			{"NameHasOwner times out", slow, cli.listWithout, true},
-			{"ListActivatableNames fails", cli.notOwned, unreachable, true},
-			{"ListActivatableNames times out", cli.notOwned, slow, true},
+			{name: "owned and open", nameHasOwner: cli.owned, listNames: unexpected, unlock: open, want: true},
+			{name: "activatable and open", nameHasOwner: cli.notOwned, listNames: cli.listWith, unlock: open, want: true},
+			{name: "confirmed absent", nameHasOwner: cli.notOwned, listNames: cli.listWithout, unlock: open, want: false},
+			{name: "bus unreachable", nameHasOwner: unreachable, listNames: unreachable, unlock: unreachable, want: false},
+			{name: "NameHasOwner times out", nameHasOwner: slow, listNames: cli.listWithout, unlock: open, want: true},
+			{name: "ListActivatableNames fails", nameHasOwner: cli.notOwned, listNames: unreachable, unlock: open, want: true},
+			{name: "ListActivatableNames times out", nameHasOwner: cli.notOwned, listNames: slow, unlock: open, want: true},
+
+			{name: "owned without a keyring", nameHasOwner: cli.owned, listNames: unexpected, unlock: cli.unlock(noPrompt), want: false},
+			{name: "activatable without a keyring", nameHasOwner: cli.notOwned, listNames: cli.listWith, unlock: cli.unlock(noPrompt), want: false},
+			{name: "locked without a display", nameHasOwner: cli.owned, listNames: unexpected, unlock: cli.unlock(prompt), want: false},
+			{name: "locked on X11", nameHasOwner: cli.owned, listNames: unexpected, unlock: cli.unlock(prompt), env: []string{"DISPLAY=:0"}, want: true},
+			{name: "locked on Wayland", nameHasOwner: cli.owned, listNames: unexpected, unlock: cli.unlock(prompt), env: []string{"WAYLAND_DISPLAY=wayland-0"}, want: true},
+			{name: "no keyring on a desktop", nameHasOwner: cli.owned, listNames: unexpected, unlock: cli.unlock(noPrompt), env: []string{"DISPLAY=:0"}, want: false},
+			{name: "login open without a default alias", nameHasOwner: cli.owned, listNames: unexpected, unlock: cli.unlock(noPrompt, login), want: true},
+			{name: "default open without a login keyring", nameHasOwner: cli.owned, listNames: unexpected, unlock: cli.unlock(noPrompt, defaultAlias), want: true},
+			{name: "login open and default locked", nameHasOwner: cli.owned, listNames: unexpected, unlock: cli.unlock(prompt, login), want: true},
+			{name: "default open and login locked", nameHasOwner: cli.owned, listNames: unexpected, unlock: cli.unlock(prompt, defaultAlias), want: false},
+			{name: "Unlock fails", nameHasOwner: cli.owned, listNames: unexpected, unlock: unreachable, want: true},
+			{name: "Unlock times out", nameHasOwner: cli.owned, listNames: unexpected, unlock: slow, want: true},
+			{name: "Unlock reply is unreadable", nameHasOwner: cli.owned, listNames: unexpected, unlock: "echo garbage", want: true},
 		}
 		for _, tt := range tests {
 			t.Run(cli.name+"/"+tt.name, func(t *testing.T) {
-				bin := t.TempDir()
-				script := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in\n*NameHasOwner*) %s ;;\n*) %s ;;\nesac\n", tt.nameHasOwner, tt.listNames)
-				writeTestExecutable(t, filepath.Join(bin, cli.name), []byte(script))
 				t.Setenv("PATH", bin)
 				// Generous unless the case is about the timeout, so a loaded
 				// machine cannot turn a prompt answer into a timed-out one.
 				antigravitySecretServiceProbeTimeout = 30 * time.Second
-				if tt.nameHasOwner == slow || tt.listNames == slow {
+				if slices.Contains([]string{tt.nameHasOwner, tt.listNames, tt.unlock}, slow) {
 					antigravitySecretServiceProbeTimeout = 200 * time.Millisecond
 				}
 
-				if got := probeLinuxSecretServiceAvailable([]string{"DBUS_SESSION_BUS_ADDRESS=unix:path=/fake"}); got != tt.want {
+				env := append([]string{
+					"DBUS_SESSION_BUS_ADDRESS=unix:path=/fake",
+					"FAKE_NAME_HAS_OWNER=" + tt.nameHasOwner,
+					"FAKE_LIST_NAMES=" + tt.listNames,
+					"FAKE_UNLOCK=" + tt.unlock,
+				}, tt.env...)
+				if got := probeLinuxSecretServiceAvailable(env); got != tt.want {
 					t.Fatalf("probeLinuxSecretServiceAvailable = %v, want %v", got, tt.want)
 				}
 			})
